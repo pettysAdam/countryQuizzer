@@ -27,10 +27,11 @@ SPLIT, WORLD_SPLIT = 0.4, 0.58  # share of the window above the globe; World's l
 ZOOM = {"+": 1.5, "=": 1.5, "-": 1 / 1.5, "_": 1 / 1.5}  # keys that zoom the globe
 HYPHENATED = "guinea", "timor"  # after typing these, "-" belongs to a name
 WORLDLE = "Worldle"
-# Worldle's colors, nearest to farthest. A guess's place along them grows with the logarithm of
-# its distance, so nearby guesses differ clearly: red turns to blue at 1,800 km, darkest by 10,000
-HEAT = (0, "#7a0000"), (0.47, "#ff9e9e"), (0.53, "#a6c8ff"), (1, "#001a6e")
-HEAT_SCALE, HEAT_FAR = 506, 10000  # km
+# Worldle's colors, nearest to farthest. Lavender, between red and blue, is HEAT_TURN away. Up to
+# there a guess's place grows with the logarithm of its distance, so nearby guesses differ clearly;
+# beyond it the blue darkens evenly until HEAT_FAR
+HEAT = (0, "#7a0000"), (0.44, "#ff9e9e"), (0.56, "#a6c8ff"), (1, "#001a6e")
+HEAT_SCALE, HEAT_TURN, HEAT_FAR = 300, 3500, 10000  # km
 
 
 def norm(text):
@@ -125,7 +126,10 @@ class Round:
 
 def heat(km):
     """The color for a guess this far from the mystery country: dark red when touching it."""
-    place = min(1, math.log1p(km / HEAT_SCALE) / math.log1p(HEAT_FAR / HEAT_SCALE))
+    if km <= HEAT_TURN:
+        place = 0.5 * math.log1p(km / HEAT_SCALE) / math.log1p(HEAT_TURN / HEAT_SCALE)
+    else:
+        place = 0.5 + 0.5 * min(1, (km - HEAT_TURN) / (HEAT_FAR - HEAT_TURN))
     (a, near), (b, far) = next((HEAT[i], HEAT[i + 1]) for i in range(len(HEAT) - 1) if place <= HEAT[i + 1][0])
     s = (place - a) / (b - a)
     mix = [round(int(near[i:i + 2], 16) * (1 - s) + int(far[i:i + 2], 16) * s) for i in (1, 3, 5)]
