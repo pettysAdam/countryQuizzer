@@ -12,6 +12,9 @@ SPIN, BURST = 4.25, 1.0  # the victory spin (after pulling out) and the life of 
 REST_LIMIT = 5  # closest resting zoom: keeps surroundings about the height of Western Europe
 CLOSEST, GLIDE = 40, 0.2  # the most you can zoom in; seconds one key press takes
 DETAIL = 0, 0.003, 0.008  # point spacing (radians) of the outline versions
+EARTH = 6371  # km
+NEXT_DOOR = 30  # km: closer than this counts as touching, since outlines are thinned
+COMPASS = "N", "NE", "E", "SE", "S", "SW", "W", "NW"
 
 
 def vector(lon, lat):
@@ -107,8 +110,16 @@ class Globe(tk.Canvas):
             self.land[name] = [p for r in group for p in r.versions[1]
                                if r.radius > main.radius / 2 or angle(r.center, main.center) < 0.17]
             self.middle[name] = cap(self.land[name])[0]
+        # coarse outlines for measuring how far apart countries are: everything within about
+        # 1,900 km of the main land, so Alaska counts for the United States but French Guiana
+        # does not make France a neighbor of Brazil
+        self.edge = {name: [p for r in group for p in r.versions[2]
+                            if angle(r.center, group[0].center) - group[0].radius < 0.3]
+                     for name, group in self.countries.items()}
         self.middle["Russia"] = vector(40, 56)  # frame its European side, not the middle of Siberia
         self.groups, self.focus, self.found, self.missed = [], set(), set(), set()
+        self.colors, self.hunting = {}, False  # Worldle: the fill of each guessed country
+        self.near = None  # Worldle: (name, km) of the guess closest to the mystery country
         self.pending, self.path, self.timer, self.moving = None, [], None, False
         # party: when the celebration begins (None if there is none); finale: the view after winning
         self.party, self.finale, self.bursts = None, None, []
@@ -137,6 +148,26 @@ class Globe(tk.Canvas):
             zoom = 1
         return center, max(1, min(closest, zoom))
 
+    def gap(self, a, b):
+        """Kilometers between the nearest coasts or borders of two countries; 0 if they touch."""
+        near, far = self.edge[a], self.edge[b]
+        if len(near) > len(far):
+            near, far = far, near
+        center, radius = cap(far)
+        best = -1  # the largest dot product: the closest pair of points
+        for p in near:
+            if angle(p, center) - radius > math.acos(min(1, best)):
+                continue  # too far from the other country to beat the best so far
+            best = max(best, max(p[0] * q[0] + p[1] * q[1] + p[2] * q[2] for q in far))
+        km = EARTH * math.acos(min(1, best))
+        return 0 if km < NEXT_DOOR else round(km)
+
+    def heading(self, a, b):
+        """The compass direction from the middle of one country toward the middle of another."""
+        east, north = axes(self.middle[a])
+        turn = math.atan2(dot(self.middle[b], east), dot(self.middle[b], north))
+        return COMPASS[round(turn / (math.tau / 8)) % 8]
+
     def heart(self, group):
         return unit([sum(axis) for axis in zip(*(self.middle[n] for n in group))])
 
@@ -144,6 +175,12 @@ class Globe(tk.Canvas):
         """The default view: the middles of the countries still to be guessed."""
         if self.finale:
             return self.finale
+        if self.hunting:  # Worldle: center the closest guess, and as far around it as the mystery could be
+            name, km = (next(iter(self.missed)), 0) if self.missed else self.near or (None, 0)
+            if not name:
+                return self.view
+            reach = min(math.pi / 2, cap(self.land[name])[1] + max(km, 400) / EARTH)
+            return self.middle[name], max(1, min(REST_LIMIT, 0.9 / math.sin(reach)))
         if not self.focus - self.found:  # this group is done: go to the nearest unfinished one
             unfinished = [g for g in self.groups if g - self.found]
             if unfinished:
@@ -152,13 +189,16 @@ class Globe(tk.Canvas):
         left = self.focus - self.found or set().union(*self.groups)
         return self.fit([self.middle[n] for n in left], REST_LIMIT, 0.92)
 
-    def start(self, groups, found):
-        """Begin a round. found is shared with the quiz, so the globe sees every guess."""
+    def start(self, groups, found, colors=None):
+        """Begin a round. found is shared with the quiz, so the globe sees every guess.
+        colors, shared the same way, makes it a Worldle round: guesses filled in these colors."""
         self.halt()
         self.groups, self.found, self.missed = [set(g) for g in groups], found, set()
+        self.hunting, self.colors = colors is not None, {} if colors is None else colors
+        self.near = None
         self.finale = None
         self.focus = self.groups[0]
-        self.view = self.rest()
+        self.view = (vector(10, 20), 1.0) if self.hunting else self.rest()
         self.draw()
 
     def resize(self, event):
@@ -172,7 +212,7 @@ class Globe(tk.Canvas):
         self.focus = next(g for g in self.groups if name in g)
         goal = self.fit(self.land[name], CLOSEST, 0.8)
         if won:  # finish on the whole globe, facing the last continent
-            x, y, z = self.heart(self.focus)
+            x, y, z = self.middle[name] if self.hunting else self.heart(self.focus)
             lon = math.degrees(math.atan2(y, x))
             lat = max(-35, min(35, math.degrees(math.asin(z))))
             self.finale = vector(lon, lat), 1.0
@@ -341,9 +381,10 @@ class Globe(tk.Canvas):
                 continue
             dark = ring.name in self.found and ring.name != self.pending
             missed = ring.name in self.missed
+            color = self.colors.get(ring.name) if ring.name != self.pending else None
             # countries too small to see get a dot once found or revealed
-            if (dark or missed) and self.countries[ring.name][0].radius * size < 4 and front > 0:
-                specks.append((project(ring.center), "" if dark else "gray50"))
+            if (dark or missed or color) and self.countries[ring.name][0].radius * size < 4 and front > 0:
+                specks.append((project(ring.center), "gray50" if missed else "", color or "black"))
             if ring.radius * size < 0.5:
                 continue
             points = ring.versions[version]
@@ -357,16 +398,16 @@ class Globe(tk.Canvas):
             left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
             if right < 0 or left > w or bottom < 0 or top > h:
                 continue  # off screen
-            if self.moving and not (dark or missed) and right - left < 3 and bottom - top < 3:
+            if self.moving and not (dark or missed or color) and right - left < 3 and bottom - top < 3:
                 continue  # a speck nobody can see in motion
             shape = [0] * (2 * len(xs))
             shape[0::2], shape[1::2] = xs, ys
             self.create_polygon(
-                shape, width=1, fill="black" if dark or missed else "white",
+                shape, width=1, fill=color or ("black" if dark or missed else "white"),
                 stipple="gray50" if missed else "",  # white borders would hide tiny islands
                 outline="white" if dark and ring.radius * size > 8 else "black")
-        for (x, y), stipple in specks:
-            self.disc(x, y, 5, stipple)
+        for (x, y), stipple, fill in specks:
+            self.disc(x, y, 5, stipple, fill)
         if self.party:
             self.fireworks(w, h)
 
@@ -386,8 +427,8 @@ class Globe(tk.Canvas):
                     y = 4 * round((down * h + share * spread * math.sin(turn) + 0.12 * h * age * age) / 4)
                     self.create_rectangle(x - half, y - half, x + half, y + half, fill="black", outline="white")
 
-    def disc(self, x, y, radius, stipple):
+    def disc(self, x, y, radius, stipple, fill="black"):
         """A circle drawn as a polygon, because Windows ignores stipple patterns on ovals."""
         turns = [math.tau * i / 120 for i in range(120)]
         points = [(x + radius * math.cos(a), y + radius * math.sin(a)) for a in turns]
-        self.create_polygon(points, fill="black", stipple=stipple, outline="black")
+        self.create_polygon(points, fill=fill, stipple=stipple, outline="black")

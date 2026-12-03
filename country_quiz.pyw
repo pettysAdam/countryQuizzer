@@ -1,5 +1,5 @@
 """Country Quiz. Double-click to run, or: python country_quiz.pyw"""
-import ctypes, textwrap, time, unicodedata
+import ctypes, math, random, textwrap, time, unicodedata
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -26,6 +26,11 @@ FONT = "Lucida Console"
 SPLIT, WORLD_SPLIT = 0.4, 0.58  # share of the window above the globe; World's list needs more
 ZOOM = {"+": 1.5, "=": 1.5, "-": 1 / 1.5, "_": 1 / 1.5}  # keys that zoom the globe
 HYPHENATED = "guinea", "timor"  # after typing these, "-" belongs to a name
+WORLDLE = "Worldle"
+# Worldle's colors, nearest to farthest. A guess's place along them grows with the logarithm of
+# its distance, so nearby guesses differ clearly: red turns to blue at 1,800 km, darkest by 10,000
+HEAT = (0, "#7a0000"), (0.47, "#ff9e9e"), (0.53, "#a6c8ff"), (1, "#001a6e")
+HEAT_SCALE, HEAT_FAR = 506, 10000  # km
 
 
 def norm(text):
@@ -34,7 +39,7 @@ def norm(text):
 
 
 REGIONS = {region: names.split(",") for region, names in DATA.items()}
-MODES = [*REGIONS, "World"]
+MODES = [*REGIONS, "World", WORLDLE]
 NAMES = {norm(n): n for names in REGIONS.values() for n in names}
 KEYS = NAMES | {norm(a): n for n, aliases in ALIASES.items() for a in aliases.split(",")}
 KEYS |= {"st" + k[5:]: n for k, n in NAMES.items() if k.startswith("saint")}
@@ -118,6 +123,80 @@ class Round:
         return "%d:%02d" % divmod(int((self.end or time.time()) - self.start), 60)
 
 
+def heat(km):
+    """The color for a guess this far from the mystery country: dark red when touching it."""
+    place = min(1, math.log1p(km / HEAT_SCALE) / math.log1p(HEAT_FAR / HEAT_SCALE))
+    (a, near), (b, far) = next((HEAT[i], HEAT[i + 1]) for i in range(len(HEAT) - 1) if place <= HEAT[i + 1][0])
+    s = (place - a) / (b - a)
+    mix = [round(int(near[i:i + 2], 16) * (1 - s) + int(far[i:i + 2], 16) * s) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(mix)
+
+
+class Hunt:
+    """A Worldle round: guess countries, each colored by how close it is, until the mystery one."""
+    region = WORLDLE
+
+    def __init__(self, level):
+        self.level = level
+        self.target = random.choice(sorted(NAMES.values()))
+        self.guesses = []  # (name, km, heading)
+        self.found = set()  # every guessed name
+        self.colors = {}  # shared with the globe
+        self.message = "Guess a country and press Enter.  Esc goes back."
+        self.start, self.end, self.won = time.time(), None, False
+        self.clear()
+
+    def clear(self):
+        self.text = ""
+
+    def backspace(self):
+        self.text = self.text[:-1]
+
+    def type(self, char):
+        self.text += char
+
+    def lookup(self):
+        """The country typed, forgiving one wrong, missing or extra letter in names of 6+ letters."""
+        typed = norm(self.text)
+        if typed in KEYS:
+            return KEYS[typed]
+        close = {n for k, n in KEYS.items() if len(k) >= 6 and distances(typed, k)[-1] <= 1}
+        return close.pop() if len(close) == 1 else None
+
+    def guess(self, name, km, heading):
+        self.clear()
+        if name in self.found:
+            self.message = f"Already guessed {name}."
+            return False
+        km = 0 if name == self.target else km
+        self.found.add(name)
+        self.guesses.append((name, km, heading))
+        self.colors[name] = heat(km)
+        if name == self.target:
+            self.finish(won=True)
+        elif self.level == "Hard":
+            self.message = name
+        else:
+            self.message = f"{name}: {self.distance(km)}" + (f" {heading}" if self.level == "Easy" else "")
+        return True
+
+    @staticmethod
+    def distance(km):
+        return "touching" if km == 0 else f"{km:,} km"
+
+    def finish(self, won=False):
+        self.end, self.won = time.time(), won
+        self.clear()
+        tries = f"{len(self.guesses)} guess{'' if len(self.guesses) == 1 else 'es'}"
+        if won:
+            self.message = f"{self.target} in {tries}, {self.clock()}!"
+        else:
+            self.message = f"It was {self.target}.  {tries} in {self.clock()}."
+
+    def clock(self):
+        return "%d:%02d" % divmod(int((self.end or time.time()) - self.start), 60)
+
+
 class App:
     def __init__(self, root):
         self.root, self.level, self.round, self.leaving = root, LEVELS[0], None, False
@@ -171,14 +250,17 @@ class App:
                         lambda v=level: self.choose(v), level == self.level)
         for i, mode in enumerate(MODES):
             self.button(middle - p(175), p(145 + i * 48), p(350), f"{i + 1}  {mode}", lambda m=mode: self.begin(m))
-        self.write(middle, p(505), "E M H: level    1-7: start", 13)
+        self.write(middle, p(145 + len(MODES) * 48 + 20), f"E M H: level    1-{len(MODES)}: start", 13)
 
     def draw_round(self):
         p, r, w = self.px, self.round, self.canvas.winfo_width()
         self.title_bar(f"{r.region} - {r.level}")
         self.box(p(20), p(55), min(p(460), w - p(460)), p(36))
         self.write(p(32), p(73), r.text + ("" if r.end else "_"), 18, anchor="w", tags="typed")
-        if r.level != "Hard":
+        hunt = isinstance(r, Hunt)
+        if hunt:
+            self.write(w - p(250), p(73), f"{len(r.guesses)} guess{'' if len(r.guesses) == 1 else 'es'}", 18, anchor="e")
+        elif r.level != "Hard":
             self.write(w - p(250), p(73), f"{len(r.targets - r.found)} left", 18, anchor="e")
         self.write(w - p(160), p(73), r.clock(), 18, anchor="e", tags="time")
         label, action = ("Menu", self.leave) if r.end else ("Give Up", self.give_up)
@@ -186,7 +268,39 @@ class App:
         self.write(p(20), p(112), r.message, anchor="w")
         split = int(self.canvas.winfo_height() * self.split)
         self.canvas.create_line(0, split - p(2), w, split - p(2), width=p(2))
-        self.draw_board(p(130), split - p(6))
+        (self.draw_guesses if hunt else self.draw_board)(p(130), split - p(6))
+
+    def draw_guesses(self, top, bottom):
+        """Worldle's guesses, nearest first, in columns: color, name, then the hints the level gives."""
+        p, r = self.px, self.round
+        shown = sorted(r.guesses, key=lambda g: (g[1], g[0] != r.target))
+        if r.end and not r.won:
+            shown.insert(0, (r.target, None, None))
+        if not shown:
+            return
+        hints = {"Easy": 15, "Medium": 12, "Hard": 0}[r.level]  # characters the hints take
+        wide = 3 + max(len(name) for name, _, _ in shown) + (2 + hints if hints else 0)  # one column
+        for size in range(16, 8, -1):  # the largest font at which every guess fits
+            font = tkfont.Font(family=FONT, size=-p(size))
+            cw, lh = font.measure("0"), font.metrics("linespace")
+            rows = max(1, (bottom - top) // lh)
+            columns = -(-len(shown) // rows)
+            if columns * cw * (wide + 4) <= self.canvas.winfo_width() - p(40):
+                break
+        for i, (name, km, heading) in enumerate(shown):
+            x, y = p(20) + (i // rows) * cw * (wide + 4), top + (i % rows) * lh
+            if km is None:  # given up: the answer, white on black like a missed country
+                item = self.write(x + cw * 3, y, name, size, anchor="nw", fill="white")
+                self.canvas.tag_raise(item, self.canvas.create_rectangle(self.canvas.bbox(item), fill="black"))
+                continue
+            self.canvas.create_rectangle(x, y + lh * 0.15, x + cw * 2, y + lh * 0.85,
+                                         fill=r.colors[name], width=p(2))
+            self.write(x + cw * 3, y, name, size, anchor="nw")
+            if hints:
+                hint = "✓" if name == r.target else Hunt.distance(km)
+                if r.level == "Easy" and km:
+                    hint += f" {heading:<2}"
+                self.write(x + cw * wide, y, hint, size, anchor="ne")
 
     def layout(self, width, height):
         """Largest font at which the completed board fits, so text never changes size."""
@@ -242,16 +356,27 @@ class App:
         self.draw()
 
     def begin(self, mode):
-        self.round, self.leaving = Round(mode, self.level), False
+        self.leaving = False
         self.split = WORLD_SPLIT if mode == "World" else SPLIT
         self.globe.place(rely=self.split, relwidth=1, relheight=1 - self.split)
-        groups = REGIONS.values() if mode == "World" else [self.round.targets]
-        self.globe.start(groups, self.round.found)
+        if mode == WORLDLE:
+            self.round = Hunt(self.level)
+            self.globe.start([NAMES.values()], set(), self.round.colors)
+        else:
+            self.round = Round(mode, self.level)
+            groups = REGIONS.values() if mode == "World" else [self.round.targets]
+            self.globe.start(groups, self.round.found)
         self.draw()
 
     def give_up(self):
-        self.round.finish()
-        self.globe.reveal(self.round.targets - self.round.found)
+        r = self.round
+        r.finish()
+        if isinstance(r, Hunt):  # fly to the answer, shaded like a missed country
+            self.globe.missed = {r.target}
+            self.draw()
+            self.canvas.update_idletasks()
+            return self.globe.fly(r.target)
+        self.globe.reveal(r.targets - r.found)
         self.draw()
 
     def leave(self):
@@ -267,7 +392,7 @@ class App:
     def key(self, event):
         r, char = self.round, event.char
         if not r:
-            if char and char in "1234567":
+            if char and char.isdigit() and 1 <= int(char) <= len(MODES):
                 self.begin(MODES[int(char) - 1])
             for level in LEVELS:
                 if char.lower() == level[0].lower():
@@ -286,6 +411,8 @@ class App:
         if r.end or not (editing or char and char.isprintable()):
             return
         self.leaving = False
+        if isinstance(r, Hunt):
+            return self.hunt_key(event)
         found, message = set(r.found), r.message
         if event.keysym in ("Escape", "Return"):
             r.clear()
@@ -300,6 +427,29 @@ class App:
         self.canvas.update_idletasks()  # paint the list before the globe starts moving
         for name in r.found - found:
             self.globe.fly(name, won=r.end is not None)
+
+    def hunt_key(self, event):
+        r = self.round
+        if event.keysym == "Return":
+            if not r.text.strip():
+                return
+            name = r.lookup()
+            if not name:
+                r.message = f'"{r.text.strip()}" is not a country I know.'
+                r.clear()
+            elif r.guess(name, self.globe.gap(name, r.target), self.globe.heading(name, r.target)):
+                self.globe.near = min(r.guesses, key=lambda g: g[1])[:2]  # where the globe rests
+                self.draw()
+                self.canvas.update_idletasks()  # paint the list before the globe starts moving
+                return self.globe.fly(name, won=r.won)
+            return self.draw()
+        if event.keysym == "Escape":
+            r.clear()
+        elif event.keysym == "BackSpace":
+            r.backspace()
+        else:
+            r.type(event.char)
+        self.canvas.itemconfig("typed", text=r.text + "_")
 
     def tick(self):
         if self.round:
